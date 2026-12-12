@@ -1,156 +1,110 @@
-import sys
-from pathlib import Path
-
-import joblib
-import numpy as np
-import shap
-from fastapi import FastAPI
+import numpy as np, joblib, shap
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel
 from xgboost import XGBClassifier
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-from features import make_features_sf  # noqa: E402
+from features import make_all_features, group_of
 
-# ---- Model + thresholds (trained in ml/train_model.ipynb) ----
+app = FastAPI(title="Bill Anomaly Check")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
 model = XGBClassifier()
-model.load_model(str(HERE / "bill_model.json"))
-feat_names = joblib.load(HERE / "feat_names.joblib")
-_thr = joblib.load(HERE / "thresholds.joblib")
-MED_T, HIGH_T = _thr["medium"], _thr["high"]
+model.load_model("bill_model.json")
+feat_names = joblib.load("feat_names.joblib")
+th = joblib.load("thresholds.joblib")
+peer = joblib.load("peer_ref.joblib")
+EDGES, PEER_REF = peer["edges"], peer["peer_ref"]
 explainer = shap.TreeExplainer(model)
-
-# ---- Rule layer: tunable thresholds ----
-DROP_MED, DROP_HIGH = 0.40, 0.60   # last 3 months lower than previous 9 by this fraction
-ZERO_MED, ZERO_HIGH = 2, 4         # months below 10% of the yearly average
-SPIKE_FACTOR = 2.5                 # a month above 2.5x the median is a spike
-SPIKE_MED = 3                      # spikes needed for Medium (spikes never force High)
-
-ORDER = {"Low": 0, "Medium": 1, "High": 2}
-NAMES = ["Low", "Medium", "High"]
-
-SAMPLES = {
-    "big_drop": [210, 198, 205, 190, 220, 230, 215, 200, 90, 80, 75, 70],
-    "normal":   [200, 205, 198, 210, 202, 199, 207, 204, 201, 206, 203, 200],
-    "spiky":    [100, 110, 300, 95, 105, 280, 100, 98, 310, 102, 99, 290],
-    "zeros":    [200, 210, 0, 0, 0, 205, 198, 0, 0, 202, 200, 0],
-}
 
 
 def reason_text(name, x):
-    if name == "mom_min":          return f"Largest single-month change: {x*100:.0f}%"
-    if name == "mom_abs_max":      return f"Biggest month-to-month swing: {x*100:.0f}%"
-    if name == "mom_mean":         return f"Average month-to-month change is {x*100:.0f}%"
-    if name == "last3_vs_prev9":   return f"Last 3 months are {abs(1-x)*100:.0f}% {'lower' if x<1 else 'higher'} than the 9 before"
-    if name == "near_zero_months": return f"{int(x)} month(s) with near-zero usage"
-    if name == "cv":               return f"Usage is very uneven (variation {x:.2f})"
-    if name == "trend_rel":        return f"Usage is trending {'down' if x<0 else 'up'} over the year"
-    if name == "last_vs_mean":     return f"Latest month is {abs(1-x)*100:.0f}% {'below' if x<1 else 'above'} your yearly average"
-    if name == "min_ratio":        return f"Lowest month is only {x*100:.0f}% of your average"
-    if name == "median_ratio":     return f"Your typical month is only {x*100:.0f}% of your average, so a few months are pulling it up"
-    if name == "max_ratio":        return f"Highest month is {x:.1f}x your average"
-    return f"Unusual {name.replace('_', ' ')}"
+    t = {
+        "mom_min": f"Largest single-month change: {x*100:.0f}%",
+        "mom_abs_max": f"Biggest month-to-month swing: {x*100:.0f}%",
+        "mom_mean": f"Average month-to-month change is {x*100:.0f}%",
+        "last3_vs_prev9": f"Last 3 months are {abs(1-x)*100:.0f}% {'lower' if x < 1 else 'higher'} than the 9 before",
+        "near_zero_months": f"{int(x)} month(s) with near-zero usage",
+        "cv": f"Usage is very uneven (variation {x:.2f})",
+        "trend_rel": f"Usage is trending {'down' if x < 0 else 'up'} over the year",
+        "last_vs_mean": f"Latest month is {abs(1-x)*100:.0f}% {'below' if x < 1 else 'above'} your yearly average",
+        "min_ratio": f"Lowest month is only {x*100:.0f}% of your average",
+        "max_ratio": f"Highest month is {x:.1f}x your average",
+        "median_ratio": f"Typical month is {x*100:.0f}% of your average",
+        "vs_peer_level": f"Your usage is {x*100:.0f}% of similar homes' average",
+        "vs_peer_last3": f"Your last 3 months are {x*100:.0f}% of similar homes' last 3",
+        "drop_minus_peer_drop": "Your recent usage changed differently from similar homes",
+        "peer_corr": f"Your monthly pattern differs from similar homes (match {x:.2f})",
+        "peer_gap": f"Your months differ from similar homes by {x*100:.0f}% on average",
+    }
+    return t.get(name, f"Unusual {name.replace('_', ' ')}")
 
 
-def rule_check(w):
-    """Returns (band, reasons, flagged_month_indices)."""
-    eps = 1e-6
-    band = 0
-    reasons, flagged = [], set()
-    mean = w.mean()
-
-    prev9 = w[:-3].mean()
-    if prev9 > eps:
-        drop = 1 - w[-3:].mean() / prev9
-        if drop >= DROP_MED:
-            band = max(band, 2 if drop >= DROP_HIGH else 1)
-            reasons.append(f"Your last 3 months dropped {drop*100:.0f}% compared with the 9 before")
-            flagged.update([9, 10, 11])
-
-    if mean > eps:
-        zero_idx = [i for i in range(12) if w[i] < 0.1 * mean]
-        if len(zero_idx) >= ZERO_MED:
-            band = max(band, 2 if len(zero_idx) >= ZERO_HIGH else 1)
-            reasons.append(f"{len(zero_idx)} month(s) show near-zero usage")
-            flagged.update(zero_idx)
-
-    med = float(np.median(w))
-    if med > eps:
-        spike_idx = [i for i in range(12) if w[i] > SPIKE_FACTOR * med]
-        if len(spike_idx) >= SPIKE_MED:
-            band = max(band, 1)
-            reasons.append(f"{len(spike_idx)} month(s) are more than {SPIKE_FACTOR}x your typical usage")
-            flagged.update(spike_idx)
-
-    return NAMES[band], reasons, sorted(flagged)
+def rule_flags(w):
+    """Informational notes only. They do NOT change the risk band
+    (per-rule tests on SGCC showed no lift over the base rate)."""
+    out, mean, med = [], w.mean(), np.median(w)
+    prev9, last3 = w[:-3].mean(), w[-3:].mean()
+    zeros = int((w < 0.1 * mean).sum()) if mean > 0 else len(w)
+    if prev9 > 0 and last3 < 0.5 * prev9:
+        out.append(f"Last 3 months are {(1 - last3 / prev9) * 100:.0f}% lower than the 9 before")
+    if zeros >= 2:
+        out.append(f"{zeros} months with near-zero usage (empty home, travel or meter fault?)")
+    if med > 0 and zeros < 3:
+        spikes = int((w > 2 * med).sum())
+        if spikes >= 3:
+            out.append(f"{spikes} months are more than 2x your typical month")
+    return out
 
 
-def analyze_months(months):
+def analyze(months):
     w = np.array(months, dtype=float)
-    x = np.array([make_features_sf(w)])
-
-    # NOTE: model score is not a real probability (scale_pos_weight), so it is never returned.
+    x = np.array([make_all_features(w, PEER_REF, EDGES)])
     score = float(model.predict_proba(x)[0, 1])
-    model_band = "High" if score >= HIGH_T else "Medium" if score >= MED_T else "Low"
-    rule_band, rule_reasons, flagged = rule_check(w)
-    band = NAMES[max(ORDER[model_band], ORDER[rule_band])]
+    band = "High" if score >= th["high"] else "Medium" if score >= th["medium"] else "Low"
 
-    reasons = []
-    if band != "Low":
-        sv = explainer.shap_values(x)[0]
-        top = [i for i in np.argsort(sv)[::-1] if sv[i] > 0][:3]
-        reasons = [{"text": t, "source": "rule"} for t in rule_reasons]
-        reasons += [{"text": reason_text(feat_names[i], x[0][i]), "source": "model"} for i in top]
-        reasons = reasons[:5]
+    sv = explainer.shap_values(x)[0]
+    top = [i for i in np.argsort(sv)[::-1] if sv[i] > 0][:6]
+    model_reasons = [{"text": reason_text(feat_names[i], x[0][i]), "source": "model"} for i in top]
+    skip = ("Typical month", "0 month(s)")
+    model_reasons = [r for r in model_reasons if not r["text"].startswith(skip)][:3]
+    notes = rule_flags(w)
+    model_reasons = [r for r in model_reasons if r["text"] not in notes]
 
-    summary = {
-        "Low": "No unusual pattern found in your last 12 months.",
-        "Medium": "Some unusual changes in your usage. Worth a closer look.",
-        "High": "Strong unusual pattern in your usage. Check your meter and bills.",
-    }[band]
+    if band == "Low":
+        msg = ("Model risk is low, but please check the notes below"
+               if notes else "No unusual billing pattern found")
+        reasons = [{"text": msg, "source": "none"}]
+    else:
+        reasons = model_reasons
 
     return {
         "risk_band": band,
-        "summary": summary,
         "reasons": reasons,
+        "notes": notes,
         "chart": {
-            "labels": [f"M{i+1}" for i in range(12)],
-            "values": [round(float(v), 1) for v in w],
-            "average": round(float(w.mean()), 1),
-            "flagged": flagged,
+            "months": [f"M{i+1}" for i in range(len(w))],
+            "values": w.tolist(),
+            "peer": [round(float(v), 1) for v in PEER_REF[group_of(w, EDGES)]],
         },
     }
 
 
-# ---- API ----
-app = FastAPI(title="Bill Anomaly Check")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
-
-
-class AnalyzeRequest(BaseModel):
-    months: list[float]  # 12 monthly kWh values, oldest first, newest last
-
-    @field_validator("months")
-    @classmethod
-    def check_months(cls, v):
-        if len(v) != 12:
-            raise ValueError("Provide exactly 12 monthly kWh values (oldest to newest).")
-        if any((not np.isfinite(m)) or m < 0 for m in v):
-            raise ValueError("Values must be non-negative numbers.")
-        return v
+class Bills(BaseModel):
+    months: list[float]
 
 
 @app.post("/api/analyze")
-def analyze(req: AnalyzeRequest):
-    return analyze_months(req.months)
+def analyze_endpoint(b: Bills):
+    if len(b.months) != 12 or any(v < 0 for v in b.months):
+        raise HTTPException(422, "Enter exactly 12 non-negative monthly kWh values.")
+    return analyze(b.months)
 
 
 @app.get("/api/sample")
 def sample():
-    return {"samples": SAMPLES}
-
-
-@app.get("/api/health")
-def health():
-    return {"status": "ok"}
+    return {
+        "normal":     [200, 205, 198, 210, 202, 199, 207, 204, 201, 206, 203, 200],
+        "suspicious": [210, 198, 205, 190, 220, 230, 215, 200, 90, 80, 75, 70],
+        "faulty":     [200, 210, 0, 0, 0, 205, 198, 0, 0, 202, 200, 0],
+    }
