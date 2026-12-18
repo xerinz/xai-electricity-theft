@@ -1,5 +1,4 @@
-# TODO: project name
-
+# TODO: XAI Electricity Theft
 An explainable AI (XAI) system that helps household consumers check their electricity meter for unusual usage that may be theft, and explains why and when it was flagged.
 
 Built for the **INCEPTRIX 3.0 hackathon** (Round 1 submission).
@@ -114,12 +113,3 @@ TODO: add precision, recall, F1 and the confusion matrix, and say clearly whethe
 - [ ] Connect the trained XAI model to the app
 - [ ] Test on real data
 
-## Team
-
-| Name | Role |
-|---|---|
-| TODO | TODO |
-
-## License
-
-TODO
